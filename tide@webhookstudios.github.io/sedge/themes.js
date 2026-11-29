@@ -220,11 +220,13 @@ export class GSettingsStore extends Store {
     }
 }
 
-/** Whether the desktop is dark right now (for shell code, which has no libadwaita). */
+/** Whether GNOME Shell's own UI (menus, panels) is dark right now, for shell code, which has no
+ *  libadwaita. The shell is dark unless the desktop asks for light: 'default' means dark here,
+ *  even though apps read 'default' as light. */
 export function desktopDark() {
     try {
         const s = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
-        return s.get_string('color-scheme') === 'prefer-dark';
+        return s.get_string('color-scheme') !== 'prefer-light';
     } catch (e) {
         return false;
     }
