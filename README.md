@@ -88,7 +88,7 @@ gnome-extensions prefs tide@webhookstudios.github.io
 
 | Page | What you can change |
 |---|---|
-| General | Show inactive apps, level meters, percentages, the loudest volume (up to 150%), scrolling on the icon and its step, which side of the system menu the icon sits on |
+| General | Show inactive apps, level meters, percentages, the loudest volume (up to 150%), scrolling on the icon and its step, which side of the system menu the icon sits on, and Appearance: a color theme, light or dark, and an accent color. The theme colors the settings window and the mixer's sliders and level meters; the menu itself keeps the desktop's look |
 | Apps | Turn remembering on or off, see what Tide remembers for each app, forget one app or all of them |
 
 Changes apply to the open mixer straight away.

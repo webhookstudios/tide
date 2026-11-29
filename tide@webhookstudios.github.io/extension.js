@@ -13,6 +13,53 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 
 import {Mixer} from './mixer.js';
+import {desktopDark, mix, palette} from './sedge/themes.js';
+
+// ---- theme colors --------------------------------------------------------------
+// The menu itself keeps the shell's look (its background and text follow the desktop's light
+// or dark style). Only the sliders and level meters take the accent of the theme picked in
+// Tide's settings, made lighter or darker when needed so they stay easy to see on the menu.
+
+const channel = v => {
+    v /= 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+};
+
+function luminance(hex) {
+    const [r, g, b] = [1, 3, 5].map(i => channel(parseInt(hex.slice(i, i + 2), 16)));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(a, b) {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+/** The theme's accent as a '#rrggbb' that shows up on the menu background `menuBg`. The Sedge
+ *  theme on System takes its light or dark colors from the menu as it is drawn (the shell's
+ *  menus are dark unless the desktop asks for light). */
+export function mixerAccent(state, menuBg) {
+    const darkMenu = luminance(menuBg) < 0.18;
+    const [pal] = palette(state, darkMenu);
+    const good = c => contrast(c, menuBg) >= 3;
+    const ready = [pal.accent_bg, pal.accent].find(good);
+    if (ready)
+        return ready;
+    // Neither works on this menu (say, a light theme's dark accent on a dark menu): move it
+    // toward white on a dark menu, toward black on a light one, just far enough.
+    const toward = darkMenu ? '#ffffff' : '#000000';
+    for (let t = 0.1; t < 1; t += 0.1) {
+        const c = mix(pal.accent_bg, toward, t);
+        if (good(c))
+            return c;
+    }
+    return toward;
+}
+
+const hexOf = c => `#${[c.red, c.green, c.blue].map(v => v.toString(16).padStart(2, '0')).join('')}`;
+
+// The settings keys of the theme picker.
+const THEME_KEYS = ['theme', 'scheme', 'accent'];
 
 const VOLUME_ICONS = [
     'audio-volume-muted-symbolic',
@@ -68,7 +115,16 @@ class LevelMeter extends St.Widget {
         this._shown = 0;
         this._fill.scale_x = 0;
     }
+
+    setColor(color) {
+        this._fill.style = color ? `background-color: ${color};` : null;
+    }
 });
+
+// The theme's accent on a slider's filled part (above 100% it still turns the shell's red).
+function colorSlider(slider, color) {
+    slider.style = color ? `-barlevel-active-background-color: ${color};` : null;
+}
 
 // A list of output devices with a check next to the chosen one.
 // items: [{id, label, gicon, checked}]
@@ -198,6 +254,11 @@ class AppRow extends St.BoxLayout {
         this._streams = [];
     }
 
+    setAccent(color) {
+        colorSlider(this._slider, color);
+        this.meter.setColor(color);
+    }
+
     sync() {
         const {app} = this;
         const max = this._settings.get_int('max-volume') / 100;
@@ -310,13 +371,25 @@ class TideButton extends PanelMenu.Button {
         this._settings.connectObject('changed', (_s, key) => {
             if (key === 'app-memory')
                 return;
+            if (THEME_KEYS.includes(key)) {
+                this._recolorSoon();
+                return;
+            }
             this._syncMaster();
             this._syncApps();
             this._syncMeters();
         }, this);
 
+        // The accent can depend on the desktop's light or dark style, and on the shell's
+        // own menu colors, which change with it (or with high contrast).
+        this._accent = null;
+        this._iface = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
+        this._iface.connectObject('changed::color-scheme', () => this._recolorSoon(), this);
+        this.menu.box.connectObject('style-changed', () => this._recolorSoon(), this);
+
         this.menu.connect('open-state-changed', (_m, open) => {
             if (open) {
+                this._recolor();
                 this._syncMaster();
                 this._syncApps();
             } else {
@@ -327,6 +400,42 @@ class TideButton extends PanelMenu.Button {
 
         this._onDefaultChanged();
         this._syncApps();
+        this._recolor();
+    }
+
+    // ---- theme colors --------------------------------------------------------
+
+    _menuBackground() {
+        // The shell's menu color, once the menu has been styled; a close guess until then.
+        const box = this.menu.box;
+        try {
+            if (box.get_stage()) {
+                const c = box.get_theme_node().get_background_color();
+                if (c.alpha > 200)
+                    return hexOf(c);
+            }
+        } catch {}
+        return desktopDark() ? '#36363a' : '#fafafb';
+    }
+
+    _recolorSoon() {
+        this._recolorId ||= GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._recolorId = 0;
+            this._recolor();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _recolor() {
+        const state = Object.fromEntries(THEME_KEYS.map(k => [k, this._settings.get_string(k)]));
+        const accent = mixerAccent(state, this._menuBackground());
+        if (accent === this._accent)
+            return;
+        this._accent = accent;
+        colorSlider(this._masterSlider, accent);
+        this._masterMeter.setColor(accent);
+        for (const row of this._rows.values())
+            row.setAccent(accent);
     }
 
     _buildMenu() {
@@ -546,6 +655,7 @@ class TideButton extends PanelMenu.Button {
                 row.setApp(app);
             } else {
                 row = new AppRow(this._mixer, this._settings, app);
+                row.setAccent(this._accent);
                 this._rows.set(app.key, row);
                 this._list.add_child(row);
             }
@@ -677,6 +787,12 @@ class TideButton extends PanelMenu.Button {
 
     destroy() {
         this._stopMeters();
+        if (this._recolorId)
+            GLib.source_remove(this._recolorId);
+        this._recolorId = 0;
+        this._iface.disconnectObject(this);
+        this._iface = null;
+        this.menu.box.disconnectObject(this);
         this._masterStream?.disconnectObject(this);
         this._settings.disconnectObject(this);
         this._mixer.disconnectObject(this);

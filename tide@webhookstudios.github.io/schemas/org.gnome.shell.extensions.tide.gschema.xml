@@ -53,5 +53,22 @@
       <summary>Remembered apps</summary>
       <description>JSON object: app key to {name, icon, sink, volume, muted, seen}.</description>
     </key>
+
+    <!-- Theme (the shared Sedge picker in Settings) -->
+    <key name="theme" type="s">
+      <default>'sedge'</default>
+      <summary>Color theme</summary>
+      <description>One of the Sedge themes. It colors the settings window and the mixer's sliders and level meters.</description>
+    </key>
+    <key name="scheme" type="s">
+      <default>'system'</default>
+      <summary>Light or dark for the Sedge theme</summary>
+      <description>system, light or dark. The other themes are always light or always dark.</description>
+    </key>
+    <key name="accent" type="s">
+      <default>''</default>
+      <summary>Accent color</summary>
+      <description>Empty for the theme's own accent, or a #rrggbb color.</description>
+    </key>
   </schema>
 </schemalist>

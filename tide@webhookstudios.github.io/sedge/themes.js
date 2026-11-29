@@ -1,0 +1,231 @@
+// Sedge color themes for GJS: one list for every app, from sedge-design/themes.json.
+//
+// No GTK here (only Gio and GLib), so GNOME Shell extension code can read the theme too, for
+// anything it draws itself. The picker and the theming of windows are in theme-picker.js.
+//
+// A theme choice is three strings:
+//   theme   a key of THEMES ('sedge' by default)
+//   scheme  'system', 'light' or 'dark'. Only the Sedge theme follows it; the others are
+//           always light or always dark.
+//   accent  '' for the theme's own accent, or a '#rrggbb' color
+//
+// This file is copied in by sedge-design/sync.py. Change the kit there.
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+import {ACCENTS, THEMES} from './themes-data.js';
+
+export {ACCENTS, THEMES};
+export const DEFAULTS = {theme: 'sedge', scheme: 'system', accent: ''};
+export const SCHEMES = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
+
+const rgb = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+const hex = v => `#${v.map(x => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, '0')).join('')}`;
+
+/** a moved t of the way toward b (both '#rrggbb'). */
+export function mix(a, b, t) {
+    const [x, y] = [rgb(a), rgb(b)];
+    return hex(x.map((v, i) => v + (y[i] - v) * t));
+}
+
+export function luma(c) {
+    const [r, g, b] = rgb(c).map(v => v / 255);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** A full, valid choice from whatever was stored. */
+export function clean(state) {
+    const s = {...DEFAULTS};
+    for (const k of Object.keys(DEFAULTS)) {
+        if (state && typeof state[k] === 'string')
+            s[k] = state[k];
+    }
+    if (!(s.theme in THEMES))
+        s.theme = 'sedge';
+    if (!['system', 'light', 'dark'].includes(s.scheme))
+        s.scheme = 'system';
+    if (s.accent && !/^#[0-9a-fA-F]{6}$/.test(s.accent))
+        s.accent = '';
+    return s;
+}
+
+/** true or false when the choice fixes light or dark, null to follow the system. */
+export function forcedDark(state) {
+    const s = clean(state);
+    const theme = THEMES[s.theme];
+    if (theme.dark === null)
+        return s.scheme === 'light' ? false : s.scheme === 'dark' ? true : null;
+    return theme.dark;
+}
+
+/** [colors, dark] for a choice, accent applied. */
+export function palette(state, systemDark = false) {
+    const s = clean(state);
+    const theme = THEMES[s.theme];
+    const forced = forcedDark(s);
+    const dark = forced === null ? systemDark : forced;
+    const pal = {...(theme.dark === null ? theme[dark ? 'dark_colors' : 'light_colors'] : theme.colors)};
+    if (s.accent) {
+        pal.accent_bg = s.accent;
+        pal.accent = dark ? mix(s.accent, '#ffffff', 0.45) : mix(s.accent, '#000000', 0.12);
+        delete pal.accent_fg;
+    }
+    pal.accent_fg ??= luma(pal.accent_bg) > 0.55 ? '#1a1206' : '#ffffff';
+    pal.badge_bg = mix(pal.accent_bg, pal.view_bg, dark ? 0.72 : 0.84);
+    return [pal, dark];
+}
+
+/** [window, accent] colors for a theme's swatch (the light variant for Sedge). */
+export function swatch(themeId) {
+    const [pal] = palette({theme: themeId, scheme: 'light'});
+    return [pal.window_bg, pal.accent_bg];
+}
+
+// libadwaita's CSS variables, and the Sedge kit's own, with the palette color each one takes.
+export const LIBADWAITA = [
+    ['accent-bg-color', 'accent_bg'], ['accent-fg-color', 'accent_fg'], ['accent-color', 'accent'],
+    ['window-bg-color', 'window_bg'], ['window-fg-color', 'window_fg'],
+    ['view-bg-color', 'view_bg'], ['view-fg-color', 'window_fg'],
+    ['headerbar-bg-color', 'headerbar_bg'], ['headerbar-fg-color', 'window_fg'],
+    ['headerbar-backdrop-color', 'window_bg'],
+    ['sidebar-bg-color', 'sidebar_bg'], ['sidebar-fg-color', 'window_fg'], ['sidebar-backdrop-color', 'sidebar_bg'],
+    ['secondary-sidebar-bg-color', 'sidebar_bg'], ['secondary-sidebar-fg-color', 'window_fg'],
+    ['card-bg-color', 'card_bg'], ['card-fg-color', 'window_fg'],
+    ['dialog-bg-color', 'dialog_bg'], ['dialog-fg-color', 'window_fg'],
+    ['popover-bg-color', 'popover_bg'], ['popover-fg-color', 'window_fg'],
+    ['thumbnail-bg-color', 'popover_bg'], ['thumbnail-fg-color', 'window_fg'],
+    ['sedge-muted', 'muted'], ['sedge-line', 'line'], ['sedge-badge-bg', 'badge_bg'],
+];
+
+/** The palette as CSS variables for GTK 4. ':root' themes a whole app; an extension's
+ *  preferences window passes its own window selector (see theme-picker.js). */
+export function gtk4Css(pal, selector = ':root') {
+    let css = `${selector} {\n${LIBADWAITA.map(([v, k]) => `  --${v}: ${pal[k]};\n`).join('')}}\n`;
+    if (selector === ':root') {
+        css += LIBADWAITA.filter(([v]) => !v.startsWith('sedge-'))
+            .map(([v, k]) => `@define-color ${v.replaceAll('-', '_')} ${pal[k]};\n`).join('');
+    }
+    return css;
+}
+
+class Store {
+    constructor() {
+        this._listeners = new Set();
+    }
+
+    /** Calls fn(key) after a change; returns a function that stops it. */
+    onChanged(fn) {
+        this._listeners.add(fn);
+        return () => this._listeners.delete(fn);
+    }
+
+    _emit(key) {
+        for (const fn of [...this._listeners])
+            fn(key);
+    }
+
+    state() {
+        return clean(Object.fromEntries(Object.keys(DEFAULTS).map(k => [k, this.get(k)])));
+    }
+}
+
+/** The theme choice in ~/.config/<app id>/theme.json, so no settings schema is needed.
+ *  The file is watched, so every running copy of the app follows a change made in another. */
+export class FileStore extends Store {
+    constructor(appId) {
+        super();
+        this.path = GLib.build_filenamev([GLib.get_user_config_dir(), appId, 'theme.json']);
+        this._state = this._read();
+        this._pending = 0;
+        try {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(this.path), 0o755); // a missing folder can't be watched
+            this._monitor = Gio.File.new_for_path(this.path).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+            this._monitor.connect('changed', () => {
+                // one reload for a burst of events
+                this._pending ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => this._reload());
+            });
+        } catch (e) {
+            this._monitor = null; // No free file watchers: changes from other copies show after a restart.
+        }
+    }
+
+    _read() {
+        try {
+            const [, bytes] = GLib.file_get_contents(this.path);
+            return clean(JSON.parse(new TextDecoder().decode(bytes)));
+        } catch (e) {
+            return {...DEFAULTS}; // No file yet, or a broken one: the defaults.
+        }
+    }
+
+    _reload() {
+        this._pending = 0;
+        const fresh = this._read();
+        const changed = Object.keys(DEFAULTS).filter(k => fresh[k] !== this._state[k]);
+        this._state = fresh;
+        for (const key of changed)
+            this._emit(key);
+        return GLib.SOURCE_REMOVE;
+    }
+
+    destroy() {
+        this._monitor?.cancel();
+        if (this._pending)
+            GLib.source_remove(this._pending);
+        this._listeners.clear();
+    }
+
+    get(key) {
+        return this._state[key];
+    }
+
+    set(key, value) {
+        if (this._state[key] === value)
+            return;
+        this._state = clean({...this._state, [key]: value});
+        try {
+            GLib.mkdir_with_parents(GLib.path_get_dirname(this.path), 0o755);
+            GLib.file_set_contents(this.path, JSON.stringify(this._state));
+        } catch (e) {
+            // The choice still applies until the app closes.
+        }
+        this._emit(key);
+    }
+}
+
+/** The theme choice in GSettings: the schema needs string keys theme ('sedge'), scheme
+ *  ('system') and accent (''). Works in extension preferences and in the shell. */
+export class GSettingsStore extends Store {
+    constructor(settings) {
+        super();
+        this.settings = settings;
+        this._id = settings.connect('changed', (_s, key) => {
+            if (key in DEFAULTS)
+                this._emit(key);
+        });
+    }
+
+    get(key) {
+        return this.settings.get_string(key);
+    }
+
+    set(key, value) {
+        if (this.get(key) !== value)
+            this.settings.set_string(key, value);
+    }
+
+    destroy() {
+        this.settings.disconnect(this._id);
+        this._listeners.clear();
+    }
+}
+
+/** Whether the desktop is dark right now (for shell code, which has no libadwaita). */
+export function desktopDark() {
+    try {
+        const s = new Gio.Settings({schema_id: 'org.gnome.desktop.interface'});
+        return s.get_string('color-scheme') === 'prefer-dark';
+    } catch (e) {
+        return false;
+    }
+}

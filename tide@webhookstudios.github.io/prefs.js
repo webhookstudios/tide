@@ -5,6 +5,8 @@ import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import {applyToWindow as applySedge} from './sedge/sedge.js';
+import {GSettingsStore} from './sedge/themes.js';
+import {themeWindow, themeGroup} from './sedge/theme-picker.js';
 
 // Row titles are read as markup, so names with & or < must be escaped.
 const esc = text => GLib.markup_escape_text(text, -1);
@@ -58,7 +60,7 @@ function readMemory(settings) {
     }
 }
 
-function generalPage(settings) {
+function generalPage(settings, store) {
     const page = new Adw.PreferencesPage({title: 'General', icon_name: 'audio-volume-high-symbolic'});
 
     const mixer = new Adw.PreferencesGroup({title: 'Mixer'});
@@ -82,6 +84,9 @@ function generalPage(settings) {
         ['right', 'Right'],
     ]));
     page.add(icon);
+
+    // The shared Sedge picker. It colors this window, and the mixer's sliders and level meters.
+    page.add(themeGroup(store, {description: 'Colors this window, and the sliders and level meters in the mixer'}));
 
     return page;
 }
@@ -157,8 +162,14 @@ export default class TidePreferences extends ExtensionPreferences {
         applySedge(window, `${this.path}/sedge`);
         window.set_title('Tide');
         const settings = this.getSettings();
+        const store = new GSettingsStore(settings);
+        themeWindow(window, store, 'tide');
+        window.connect('close-request', () => {
+            store.destroy();
+            return false;
+        });
         window.set_default_size(620, 680);
-        window.add(generalPage(settings));
+        window.add(generalPage(settings, store));
         window.add(appsPage(settings));
     }
 }
