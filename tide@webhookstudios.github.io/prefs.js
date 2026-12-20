@@ -5,7 +5,7 @@ import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import {applyToWindow as applySedge} from './sedge/sedge.js';
-import {GSettingsStore} from './sedge/themes.js';
+import {GSettingsStore, SharedStore} from './sedge/themes.js';
 import {themeWindow, themeGroup} from './sedge/theme-picker.js';
 
 // Row titles are read as markup, so names with & or < must be escaped.
@@ -162,7 +162,7 @@ export default class TidePreferences extends ExtensionPreferences {
         applySedge(window, `${this.path}/sedge`);
         window.set_title('Tide');
         const settings = this.getSettings();
-        const store = new GSettingsStore(settings);
+        const store = new SharedStore('io.github.webhookstudios.Tide', 'Tide', new GSettingsStore(settings));
         themeWindow(window, store, 'tide');
         window.connect('close-request', () => {
             store.destroy();

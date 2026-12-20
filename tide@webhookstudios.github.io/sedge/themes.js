@@ -220,6 +220,260 @@ export class GSettingsStore extends Store {
     }
 }
 
+// ---- the theme shared by every Sedge app ----------------------------------------------------
+// ~/.config/webhookstudios/theme.json holds the shared look; apps/<app id>.json says whether each
+// app follows it (each app writes only its own); welcome.json marks the once-ever popup as shown;
+// grove.json says how to start Grove on its Appearance page.
+
+export const SHARED_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'webhookstudios']);
+const themePath = () => GLib.build_filenamev([SHARED_DIR, 'theme.json']);
+const appPath = id => GLib.build_filenamev([SHARED_DIR, 'apps', `${id}.json`]);
+
+function readJson(path) {
+    try {
+        const [, bytes] = GLib.file_get_contents(path);
+        const v = JSON.parse(new TextDecoder().decode(bytes));
+        return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function writeJson(path, data) {
+    try {
+        GLib.mkdir_with_parents(GLib.path_get_dirname(path), 0o755);
+        GLib.file_set_contents(path, JSON.stringify(data, null, 2)); // writes a temporary file, then renames it
+    } catch (e) {
+        // The choice still applies until the app closes.
+    }
+}
+
+const sameLook = (a, b) => Object.keys(DEFAULTS).every(k => a[k] === b[k]);
+
+/** The look every following app uses, or null if nobody has set one. */
+export function loadShared() {
+    const v = readJson(themePath());
+    return v ? clean(v) : null;
+}
+
+export function saveShared(state, by) {
+    const data = readJson(themePath()) ?? {};
+    delete data.apply_to_all; // an older format kept the per-app switch here
+    Object.assign(data, {version: 1, by}, Object.fromEntries(Object.keys(DEFAULTS).map(k => [k, state[k]])));
+    writeJson(themePath(), data);
+}
+
+export function loadFollow(id) {
+    const v = readJson(appPath(id));
+    return typeof v?.follow === 'boolean' ? v.follow : null;
+}
+
+export function saveFollow(id, name, follow) {
+    writeJson(appPath(id), {...readJson(appPath(id)) ?? {}, name, follow});
+}
+
+/** [{id, name, follow}] of every app that has joined the shared theme, by name. */
+export function listApps() {
+    const out = [];
+    try {
+        const dir = Gio.File.new_for_path(GLib.build_filenamev([SHARED_DIR, 'apps']));
+        const en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        let info;
+        while ((info = en.next_file(null))) {
+            const fn = info.get_name();
+            if (!fn.endsWith('.json'))
+                continue;
+            const v = readJson(GLib.build_filenamev([SHARED_DIR, 'apps', fn]));
+            if (!v)
+                continue;
+            const id = fn.slice(0, -5);
+            out.push({id, name: v.name ?? id.split('.').pop(), follow: v.follow !== false});
+        }
+    } catch (e) {
+        // No apps folder yet.
+    }
+    return out.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+}
+
+export const welcomeShown = () => GLib.file_test(GLib.build_filenamev([SHARED_DIR, 'welcome.json']), GLib.FileTest.EXISTS);
+export const markWelcome = by => writeJson(GLib.build_filenamev([SHARED_DIR, 'welcome.json']),
+    {shown_by: by, at: Math.floor(Date.now() / 1000)});
+
+export function groveCommand() {
+    const v = readJson(GLib.build_filenamev([SHARED_DIR, 'grove.json']));
+    if (typeof v?.exe !== 'string')
+        return null;
+    if (!GLib.file_test(v.exe, GLib.FileTest.EXISTS) && !GLib.find_program_in_path(v.exe))
+        return null;
+    return [v.exe, ...(v.args ?? []).filter(a => typeof a === 'string')];
+}
+
+/** Starts Grove on its Appearance page. */
+export function openGrove() {
+    const cmd = groveCommand();
+    if (cmd) {
+        try {
+            Gio.Subprocess.new(cmd, Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            // Grove went missing since grove.json was written.
+        }
+    }
+}
+
+/** The theme shared by every Sedge app, with this app's own store underneath. With follow on (the
+ *  default) get() and set() use webhookstudios/theme.json; off, they use the app's own store, so
+ *  the app keeps a look of its own. Gio and GLib only, so it works in the shell too. */
+export class SharedStore extends Store {
+    constructor(appId, name, own, existingUser = null) {
+        super();
+        Object.assign(this, {appId, name, own});
+        this._followListeners = new Set();
+        const ownState = own.state();
+        existingUser ??= (own.path && GLib.file_test(own.path, GLib.FileTest.EXISTS)) || !sameLook(ownState, DEFAULTS);
+        this.greet = false;   // show "Using your … theme" once: this app just joined an existing look
+        this.welcome = false; // show the once-ever "Pick a look" popup
+        let follow = loadFollow(appId);
+        if (follow === null) {
+            const shared = loadShared();
+            if (!shared) { // the first app with the shared theme: its look becomes the shared one
+                this.welcome = !existingUser && sameLook(ownState, DEFAULTS) && !welcomeShown();
+                saveShared(ownState, appId);
+                follow = true;
+            } else if (sameLook(shared, ownState)) {
+                follow = true;
+            } else if (!existingUser) { // a new app starts in the look the person already picked
+                this.greet = !sameLook(shared, DEFAULTS);
+                follow = true;
+            } else { // nobody's look changes on update
+                follow = false;
+            }
+            saveFollow(appId, name, follow);
+        }
+        this.follow = follow;
+        this.shared = loadShared() ?? {...ownState};
+        this.following = listApps().filter(a => a.follow).length;
+        this.grove = groveCommand() !== null;
+        this.open = false; // the menu's themes fold; closed at start
+        this._offOwn = own.onChanged(key => {
+            if (!this.follow)
+                this._emit(key);
+        });
+        this._pending = 0;
+        this._monitors = [];
+        this._poll = 0;
+        try {
+            GLib.mkdir_with_parents(GLib.build_filenamev([SHARED_DIR, 'apps']), 0o755);
+            for (const path of [SHARED_DIR, GLib.build_filenamev([SHARED_DIR, 'apps'])]) {
+                const m = Gio.File.new_for_path(path).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, null);
+                m.connect('changed', () => {
+                    this._pending ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => this._reload());
+                });
+                this._monitors.push(m);
+            }
+        } catch (e) {
+            // No free file watchers: look at the files' times every 2 seconds instead.
+            this._monitors.forEach(m => m.cancel());
+            this._monitors = [];
+            this._stamp = this._stamps();
+            this._poll = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+                const s = this._stamps();
+                if (s !== this._stamp) {
+                    this._stamp = s;
+                    this._reload();
+                }
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+    }
+
+    _stamps() {
+        return [themePath(), GLib.build_filenamev([SHARED_DIR, 'apps']), appPath(this.appId),
+            GLib.build_filenamev([SHARED_DIR, 'grove.json'])].map(p => {
+            try {
+                return Gio.File.new_for_path(p).query_info('time::modified', Gio.FileQueryInfoFlags.NONE, null)
+                    .get_attribute_uint64('time::modified');
+            } catch (e) {
+                return 0;
+            }
+        }).join(',');
+    }
+
+    _reload() {
+        this._pending = 0;
+        const before = this.state();
+        const follow = loadFollow(this.appId);
+        if (follow !== null)
+            this.follow = follow;
+        this.shared = loadShared() ?? this.shared;
+        this.following = listApps().filter(a => a.follow).length;
+        this.grove = groveCommand() !== null;
+        this._emitFollow();
+        const after = this.state();
+        for (const key of Object.keys(DEFAULTS)) {
+            if (before[key] !== after[key])
+                this._emit(key);
+        }
+        return GLib.SOURCE_REMOVE;
+    }
+
+    /** Calls fn() when the switch, the count of following apps or Grove's link changed. */
+    onFollowChanged(fn) {
+        this._followListeners.add(fn);
+        return () => this._followListeners.delete(fn);
+    }
+
+    _emitFollow() {
+        for (const fn of [...this._followListeners])
+            fn();
+    }
+
+    get(key) {
+        return this.follow ? this.shared[key] : this.own.get(key);
+    }
+
+    set(key, value) {
+        if (!this.follow) {
+            this.own.set(key, value);
+            return;
+        }
+        if (this.shared[key] === value)
+            return;
+        this.shared = clean({...this.shared, [key]: value});
+        saveShared(this.shared, this.appId);
+        this._emit(key);
+    }
+
+    /** On makes this app's look the shared one; off, the app keeps the current look as its own. */
+    setFollow(on) {
+        if (on === this.follow)
+            return;
+        const current = this.state();
+        if (on) {
+            this.shared = {...current};
+            saveShared(current, this.appId);
+        } else {
+            for (const key of Object.keys(DEFAULTS))
+                this.own.set(key, current[key]);
+        }
+        this.follow = on;
+        saveFollow(this.appId, this.name, on);
+        this.following = listApps().filter(a => a.follow).length;
+        this._emitFollow();
+    }
+
+    destroy() {
+        this._monitors.forEach(m => m.cancel());
+        if (this._pending)
+            GLib.source_remove(this._pending);
+        if (this._poll)
+            GLib.source_remove(this._poll);
+        this._offOwn();
+        this.own.destroy?.();
+        this._listeners.clear();
+        this._followListeners.clear();
+    }
+}
+
 /** Whether GNOME Shell's own UI (menus, panels) is dark right now, for shell code, which has no
  *  libadwaita. The shell is dark unless the desktop asks for light: 'default' means dark here,
  *  even though apps read 'default' as light. */

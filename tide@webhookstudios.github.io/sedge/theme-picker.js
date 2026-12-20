@@ -5,7 +5,11 @@
 //     import {ThemeManager, addToMenu} from './sedge/theme-picker.js';
 //     const store = new FileStore('io.github.webhookstudios.Solstice');
 //     new ThemeManager(store);              // keeps the whole app in the chosen theme
-//     addToMenu(menuButton, store);         // theme, light/dark and accent at the top of the main menu
+//     addToMenu(menuButton, store);         // a "Themes · Sedge" fold at the top of the main menu
+//
+// For the theme shared by every Sedge app, wrap the app's own store (in the shell too):
+//     const store = new SharedStore('io.github.webhookstudios.Solstice', 'Solstice', new FileStore(...));
+// It follows ~/.config/webhookstudios/theme.json, and the picker gains "Apply to all apps".
 //
 // Extension preferences, after applyToWindow() from sedge.js (every extension's preferences run
 // in one process, so the theme is applied to this window only):
@@ -37,6 +41,9 @@ function addPickerCss() {
 .sedge-swatch.selected { box-shadow: 0 0 0 2px var(--accent-bg-color); }
 .sedge-dot { min-width: 28px; min-height: 28px; border-radius: 999px; box-shadow: inset 0 0 0 1px rgb(128 128 128 / 45%); }
 .sedge-scheme button { padding: 2px 10px; min-height: 28px; }
+.sedge-fold { padding: 4px 8px; }
+.sedge-dot.sedge-dot-small { min-width: 16px; min-height: 16px; }
+.sedge-link { padding: 0 2px; min-height: 0; color: var(--accent-color); font-weight: bold; }
 `;
     for (const id of Object.keys(T.THEMES)) {
         const [win, accent] = T.swatch(id);
@@ -165,6 +172,10 @@ export function themePicker(store, showScheme = true) {
         }
         box.append(schemeBox);
     }
+    // Only Sedge has both; for the others a line says which it is instead.
+    const fixedLabel = new Gtk.Label({xalign: 0, margin_start: 4, margin_top: 2, css_classes: ['caption', 'dim-label']});
+    if (schemeBox)
+        box.append(fixedLabel);
 
     box.append(label('Accent color'));
     const accentBtns = new Map();
@@ -188,10 +199,11 @@ export function themePicker(store, showScheme = true) {
         ownCss = `sedge-dot-own-${s.theme}`;
         own.add_css_class(ownCss);
         if (schemeBox) {
-            const follows = T.THEMES[s.theme].dark === null;
-            schemeBox.set_sensitive(follows);
-            schemeBox.set_tooltip_text(follows ? null
-                : 'Pick the Sedge theme first. The other themes are always light or always dark.');
+            const fixed = T.THEMES[s.theme].dark;
+            schemeBox.set_visible(fixed === null);
+            fixedLabel.set_visible(fixed !== null);
+            if (fixed !== null)
+                fixedLabel.set_label(`${T.THEMES[s.theme].label} is a ${fixed ? 'dark' : 'light'} theme`);
             for (const [key, b] of schemeBtns) {
                 if (b.get_active() !== (key === s.scheme))
                     b.set_active(key === s.scheme);
@@ -204,7 +216,136 @@ export function themePicker(store, showScheme = true) {
     return box;
 }
 
-/** Puts the picker at the top of a Gtk.MenuButton's (or Gtk.PopoverMenu's) menu. */
+/** "Apply to all apps", under the picker: a switch, how many apps follow, and a link to Grove. */
+export function followRow(store) {
+    const row = new Gtk.Box({spacing: 10, margin_start: 6, margin_end: 6, margin_top: 4, margin_bottom: 4});
+    const text = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, hexpand: true, valign: Gtk.Align.CENTER});
+    text.append(new Gtk.Label({label: 'Apply to all apps', xalign: 0}));
+    const line = new Gtk.Box({spacing: 4});
+    const count = new Gtk.Label({xalign: 0, css_classes: ['caption', 'dim-label']});
+    const dot = new Gtk.Label({label: '·', css_classes: ['dim-label']});
+    const link = new Gtk.Button({label: 'Manage in Grove', css_classes: ['flat', 'caption', 'sedge-link']});
+    link.connect('clicked', () => T.openGrove());
+    [count, dot, link].forEach(w => line.append(w));
+    text.append(line);
+    row.append(text);
+    const sw = new Gtk.Switch({valign: Gtk.Align.CENTER, tooltip_text: 'Keep the same look in every Sedge app'});
+    sw.connect('notify::active', () => store.setFollow(sw.get_active()));
+    row.append(sw);
+    const sync = () => {
+        if (sw.get_active() !== store.follow)
+            sw.set_active(store.follow);
+        count.set_label(!store.follow ? `Only ${store.name} uses this look`
+            : store.following > 1 ? `${store.following} apps follow` : 'Apps you install later use it too');
+        dot.set_visible(store.grove);
+        link.set_visible(store.grove);
+    };
+    const off = store.onFollowChanged(sync);
+    row.connect('destroy', () => off());
+    sync();
+    return row;
+}
+
+/** The picker, plus "Apply to all apps" when the store is a SharedStore. */
+export function pickerWithFollow(store, showScheme = true) {
+    const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 2});
+    box.append(themePicker(store, showScheme));
+    if (store instanceof T.SharedStore) {
+        box.append(new Gtk.Separator({margin_top: 4}));
+        box.append(followRow(store));
+    }
+    return box;
+}
+
+const themeTitle = store => `Themes  ·  ${T.THEMES[store.get('theme')].label}`;
+
+/** A "Themes · Ember" header with the theme's dot; the picker opens under it. Starts closed. */
+export function themeFold(store, showScheme = true) {
+    addPickerCss();
+    const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
+    const header = new Gtk.Button({css_classes: ['flat', 'sedge-fold']});
+    const row = new Gtk.Box({spacing: 8});
+    const chev = Gtk.Image.new_from_icon_name('pan-end-symbolic');
+    const title = new Gtk.Label({xalign: 0, hexpand: true});
+    const dot = new Gtk.Box({css_classes: ['sedge-dot', 'sedge-dot-small', `sedge-dot-theme-${store.get('theme')}`], valign: Gtk.Align.CENTER});
+    [chev, Gtk.Image.new_from_icon_name('applications-graphics-symbolic'), title, dot].forEach(w => row.append(w));
+    header.set_child(row);
+    const revealer = new Gtk.Revealer({transition_type: Gtk.RevealerTransitionType.SLIDE_DOWN});
+    revealer.set_child(pickerWithFollow(store, showScheme));
+    box.append(header);
+    box.append(revealer);
+    box.setOpen = on => {
+        revealer.set_reveal_child(on);
+        chev.set_from_icon_name(on ? 'pan-down-symbolic' : 'pan-end-symbolic');
+        if ('open' in store)
+            store.open = on; // stays as left while the app runs
+    };
+    header.connect('clicked', () => box.setOpen(!revealer.get_reveal_child()));
+    let dotCss = `sedge-dot-theme-${store.get('theme')}`;
+    const sync = () => {
+        title.set_label(themeTitle(store));
+        dot.remove_css_class(dotCss);
+        dotCss = `sedge-dot-theme-${store.get('theme')}`;
+        dot.add_css_class(dotCss);
+    };
+    const off = store.onChanged(sync);
+    box.connect('destroy', () => off());
+    box.setOpen(store.open ?? false);
+    sync();
+    return box;
+}
+
+/** The once-ever "Pick a look" popup (welcome) or a theme dialog. */
+export function showThemeDialog(parent, store, welcome = false) {
+    const dialog = new Adw.Dialog({title: welcome ? 'Pick a look' : 'Theme', content_width: 340});
+    const box = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8, margin_top: 12, margin_bottom: 18,
+        margin_start: 18, margin_end: 18});
+    box.append(new Gtk.Label({wrap: true, xalign: 0, max_width_chars: 40, css_classes: ['dim-label'],
+        label: welcome ? "It applies to every Sedge app, including ones you install later. You can change it in any app's menu."
+            : "Change it here, or in any app's menu."}));
+    box.append(welcome ? themePicker(store) : pickerWithFollow(store));
+    const done = new Gtk.Button({label: 'Done', halign: Gtk.Align.END, margin_top: 6, css_classes: ['suggested-action', 'pill']});
+    done.connect('clicked', () => dialog.close());
+    box.append(done);
+    const view = new Adw.ToolbarView({content: box});
+    view.add_top_bar(new Adw.HeaderBar());
+    dialog.set_child(view);
+    dialog.present(parent);
+    return dialog;
+}
+
+function greet(target, store, fold) {
+    const win = target.get_root();
+    if (store.welcome) {
+        store.welcome = false;
+        if (!T.welcomeShown()) {
+            T.markWelcome(store.appId);
+            showThemeDialog(win, store, true);
+        }
+        return;
+    }
+    if (!store.greet)
+        return;
+    store.greet = false;
+    const content = win instanceof Adw.ApplicationWindow ? win.get_content() : null;
+    if (!content)
+        return;
+    let overlay = content instanceof Adw.ToastOverlay ? content : null;
+    if (!overlay) {
+        win.set_content(null);
+        overlay = new Adw.ToastOverlay({child: content});
+        win.set_content(overlay);
+    }
+    const toast = new Adw.Toast({title: `Using your ${T.THEMES[store.get('theme')].label} theme`, button_label: 'Change', timeout: 7});
+    toast.connect('button-clicked', () => {
+        fold.setOpen(true);
+        if (target instanceof Gtk.MenuButton)
+            target.popup();
+    });
+    overlay.add_toast(toast);
+}
+
+/** Puts the themes fold at the top of a Gtk.MenuButton's (or Gtk.PopoverMenu's) menu. */
 export function addToMenu(target, store, showScheme = true) {
     const popover = target instanceof Gtk.MenuButton ? target.get_popover() : target;
     const section = new Gio.Menu();
@@ -212,14 +353,30 @@ export function addToMenu(target, store, showScheme = true) {
     item.set_attribute_value('custom', new GLib.Variant('s', 'sedge-theme'));
     section.append_item(item);
     popover.get_menu_model().prepend_section(null, section);
-    const picker = themePicker(store, showScheme);
-    popover.add_child(picker, 'sedge-theme');
-    return picker;
+    const fold = themeFold(store, showScheme);
+    popover.add_child(fold, 'sedge-theme');
+    if (store instanceof T.SharedStore && target instanceof Gtk.Widget && (store.welcome || store.greet)) {
+        const id = target.connect('map', () => {
+            target.disconnect(id);
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                greet(target, store, fold);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+    return fold;
 }
 
-/** An "Appearance" preferences group holding the picker, for a settings page. */
+/** An "Appearance" preferences group: a "Themes · Ember" row that opens to the picker. */
 export function themeGroup(store, {title = 'Appearance', description = null} = {}) {
+    addPickerCss();
     const group = new Adw.PreferencesGroup({title, description});
-    group.add(themePicker(store));
+    const row = new Adw.ExpanderRow({title: themeTitle(store)});
+    const child = new Gtk.ListBoxRow({activatable: false, selectable: false});
+    child.set_child(pickerWithFollow(store));
+    row.add_row(child);
+    const off = store.onChanged(() => row.set_title(themeTitle(store)));
+    row.connect('destroy', () => off());
+    group.add(row);
     return group;
 }
